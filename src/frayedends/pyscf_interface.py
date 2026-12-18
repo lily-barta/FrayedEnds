@@ -33,6 +33,7 @@ SUPPORTED_RDM_METHODS = [
     "fci_direct_spin0",
     "fci_dhf_slow",
     "fci_direct_nosym",
+    "doci",
 ]
 
 
@@ -116,7 +117,14 @@ class PySCFInterface:
         self, method="fci", return_energy=False, use_hcb=False, *args, **kwargs
     ):
         method = method.lower()
-        if "fci" in method:
+        if method == "doci":
+            energy, civec, solver = self._run_doci(**kwargs)
+            if use_hcb:
+                rdm1, rdm2 = self.get_rdms_hcb(method="doci", wfn=civec)
+            else:
+                rdm1, rdm2 = solver.make_rdm12(civec, self.n_orbitals, self.n_electrons)
+                rdm2 = numpy.swapaxes(rdm2, 1, 2)
+        elif "fci" in method:
             from pyscf import fci
 
             c, h1, h2 = (
@@ -203,6 +211,48 @@ class PySCFInterface:
             return rdm1, rdm2, energy
         return rdm1, rdm2
 
+    def _run_doci(self, **kwargs):
+        """DOCI-CASSCF (PySCF DOCI extension) in the current orbitals.
+
+        Optimizes the rotations among the orbitals, starting from the current orbitals.
+        The rotation is stored in self.orbital_rotation; rotate the MRA orbitals with
+        Integrals.transform(orbitals, self.orbital_rotation).
+        """
+        try:
+            from pyscf import doci
+        except ImportError:
+            raise ImportError(
+                "PySCF DOCI extension not installed; "
+                "pip install git+https://github.com/pyscf/doci"
+            )
+        from pyscf import ao2mo, gto, scf
+
+        n, ne = self.n_orbitals, self.n_electrons
+        h1 = self.one_body_integrals
+        g2 = self.two_body_integrals
+        g2 = numpy.asarray(g2.elems if hasattr(g2, "elems") else g2)
+
+        # PySCF molecule with the given Hamiltonian (no nuclei, no basis set)
+        mol = gto.M(verbose=0)
+        mol.nelectron = ne
+        mol.incore_anyway = True
+        mf = scf.RHF(mol)
+        mf.get_hcore = lambda *args: h1
+        mf.get_ovlp = lambda *args: numpy.eye(n)
+        mf._eri = ao2mo.restore(8, g2, n)
+        mf.mo_coeff = numpy.eye(n)
+        mf.mo_occ = numpy.zeros(n)
+        mf.mo_occ[: ne // 2] = 2
+        mf.mo_energy = numpy.zeros(n)
+        mc = doci.CASSCF(mf, n, ne)
+        for key, value in kwargs.items():  # e.g. max_cycle_macro=50
+            setattr(mc, key, value)
+        energy = mc.kernel(numpy.eye(n))[0]
+        civec, solver = mc.ci, mc.fcisolver
+        self.orbital_rotation = mc.mo_coeff
+
+        return energy + self.constant_term, civec, solver
+
     def get_rdms_hcb(self, method, wfn):
         def get_rdms_hcb_fci(n_orbitals, n_elec, wfn):
             from pyscf import fci
@@ -247,12 +297,17 @@ class PySCFInterface:
             c = coeffs / numpy.linalg.norm(coeffs)
 
             # occ[s, p] is True when configuration s has orbital p occupied.
-            occ = ((strs[:, None] >> numpy.arange(norb)) & 1).astype(bool)
+            occ = numpy.empty((len(strs), norb), dtype=bool)
+            for p in range(norb):  
+                occ[:, p] = (strs >> p) & 1
 
             # rdm2[p, q] = <n_p n_q>
             probabilities = numpy.abs(c) ** 2
-            weighted_occ = probabilities[:, None] * occ
-            rdm2 = occ.T.astype(float) @ weighted_occ
+            rdm2 = numpy.zeros((norb, norb))
+            for p in range(norb):
+                rdm2[p, p] = probabilities[occ[:, p]].sum()
+                for q in range(p):
+                    rdm2[p, q] = rdm2[q, p] = probabilities[occ[:, p] & occ[:, q]].sum()
 
             # rdm1[p, p] = <n_p>
             rdm1 = numpy.diag(numpy.diag(rdm2)).copy()
@@ -395,7 +450,14 @@ class PySCFInterface:
             strs, coeffs = paired_ccsd_coeffs(mycc.t1, mycc.t2, max_pair_exc)
             return hcb_rdms_sparse(strs, coeffs, norb)
 
-        if method == "fci":
+        if method == "doci":
+            from pyscf.fci import cistring
+            strs = numpy.asarray(
+                cistring.make_strings(range(self.n_orbitals), self.n_electrons // 2),
+                dtype=numpy.int64,
+            )
+            return hcb_rdms_sparse(strs, wfn, self.n_orbitals)
+        elif method == "fci":
             return get_rdms_hcb_fci(self.n_orbitals, self.n_electrons, wfn)
         elif method == "cisd":
             return get_rdms_hcb_cisd(wfn)
